@@ -82,57 +82,49 @@ var cfg = config.ARP{Interval: 5 * time.Minute, Timeout: 200 * time.Millisecond}
 func TestRunPublishesHostsAndOwnAddress(t *testing.T) {
 	t.Parallel()
 
-	synctest.Test(t, func(t *testing.T) {
-		resolver := &fakeResolver{
-			hosts: map[string]net.HardwareAddr{"192.168.0.3": {2, 0, 0, 0, 0, 3}, "192.168.0.6": {2, 0, 0, 0, 0, 6}},
-			// One failing host does not end the sweep.
-			errs: map[string]error{"192.168.0.4": errors.New("no buffer space available")},
-		}
-		publisher := &fakePublisher{}
-		ctx, stop := context.WithCancel(t.Context())
-		start := time.Now()
-		ended := make(chan struct{})
+	want := map[string]entry{
+		"02:00:00:00:00:01": {"192.168.0.2", 50 * time.Minute},
+		"02:00:00:00:00:03": {"192.168.0.3", 50 * time.Minute},
+		"02:00:00:00:00:06": {"192.168.0.6", 50 * time.Minute},
+	}
 
-		go func() {
-			defer close(ended)
+	// Two of the five addresses do not answer. The pause follows after the sweep.
+	secondSweep := 2*cfg.Timeout + cfg.Interval
 
-			New(cfg, []Target{target("192.168.0.2/29", resolver)}, publisher).Run(ctx)
-		}()
+	for name, test := range map[string]struct {
+		runFor time.Duration
+		calls  int
+	}{
+		"one sweep":          {time.Minute, 5},
+		"end of the pause":   {secondSweep - time.Millisecond, 5},
+		"after second sweep": {secondSweep + time.Minute, 10},
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
 
-		time.Sleep(time.Minute)
-		synctest.Wait()
+			synctest.Test(t, func(t *testing.T) {
+				resolver := &fakeResolver{
+					hosts: map[string]net.HardwareAddr{"192.168.0.3": {2, 0, 0, 0, 0, 3}, "192.168.0.6": {2, 0, 0, 0, 0, 6}},
+					// One failing host does not end the sweep.
+					errs: map[string]error{"192.168.0.4": errors.New("no buffer space available")},
+				}
+				publisher := &fakePublisher{}
+				ctx, stop := context.WithTimeout(t.Context(), test.runFor)
 
-		want := map[string]entry{
-			"02:00:00:00:00:01": {"192.168.0.2", 50 * time.Minute},
-			"02:00:00:00:00:03": {"192.168.0.3", 50 * time.Minute},
-			"02:00:00:00:00:06": {"192.168.0.6", 50 * time.Minute},
-		}
-		if !maps.Equal(publisher.entries, want) {
-			t.Errorf("got %v, want %v", publisher.entries, want)
-		}
+				defer stop()
 
-		if resolver.calls != 5 {
-			t.Errorf("got %d requests in the first sweep, want 5", resolver.calls)
-		}
+				New(cfg, []Target{target("192.168.0.2/29", resolver)}, publisher).Run(ctx)
 
-		// The first sweep took two timeouts; the pause follows after it.
-		time.Sleep(time.Until(start.Add(cfg.Interval + 2*cfg.Timeout - time.Millisecond)))
-		synctest.Wait()
+				if !maps.Equal(publisher.entries, want) {
+					t.Errorf("got %v, want %v", publisher.entries, want)
+				}
 
-		if resolver.calls != 5 {
-			t.Error("second sweep started before the end of the pause")
-		}
-
-		time.Sleep(time.Minute)
-		synctest.Wait()
-
-		if resolver.calls != 10 {
-			t.Errorf("got %d requests after two sweeps, want 10", resolver.calls)
-		}
-
-		stop()
-		<-ended
-	})
+				if resolver.calls != test.calls {
+					t.Errorf("got %d requests, want %d", resolver.calls, test.calls)
+				}
+			})
+		})
+	}
 }
 
 // More hosts than any queue can hold: earlier versions blocked forever in the second sweep.
